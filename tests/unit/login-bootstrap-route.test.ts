@@ -17,6 +17,7 @@ type BootstrapResponse = {
   nodeCompatible: boolean;
   oidcEnabled: boolean;
   oidcDisablePasswordLogin: boolean;
+  oidcIsGoogle: boolean;
   error?: { message: string; details?: { field: string; message: string }[] };
 };
 
@@ -62,6 +63,7 @@ test("public login bootstrap route exposes metadata login page consumes", async 
     setupComplete: true,
     oidcEnabled: false,
     oidcDisablePasswordLogin: false,
+    oidcIsGoogle: false,
     passkeyAvailable: false,
     passwordLoginAllowed: true,
     nodeVersion: body.nodeVersion,
@@ -90,6 +92,7 @@ test("public login bootstrap route reports env-provided bootstrap password metad
     setupComplete: true,
     oidcEnabled: false,
     oidcDisablePasswordLogin: false,
+    oidcIsGoogle: false,
     passkeyAvailable: false,
     passwordLoginAllowed: true,
     nodeVersion: body.nodeVersion,
@@ -117,6 +120,7 @@ test("public login bootstrap route reports stored password metadata in disabled 
     setupComplete: true,
     oidcEnabled: false,
     oidcDisablePasswordLogin: false,
+    oidcIsGoogle: false,
     passkeyAvailable: false,
     passwordLoginAllowed: true,
     nodeVersion: body.nodeVersion,
@@ -138,6 +142,22 @@ test("public login bootstrap route reports oidcDisablePasswordLogin when oidc is
   assert.equal(response.status, 200);
   assert.equal(body.oidcEnabled, true);
   assert.equal(body.oidcDisablePasswordLogin, true);
+});
+
+test("public login bootstrap route identifies the configured Google issuer", async () => {
+  for (const { issuer, enabled, expected } of [
+    { issuer: "https://accounts.google.com", enabled: true, expected: true },
+    { issuer: " https://accounts.google.com/ ", enabled: true, expected: true },
+    { issuer: "https://accounts.google.com.example.org", enabled: true, expected: false },
+    { issuer: "https://sso.example.org", enabled: true, expected: false },
+    { issuer: "https://accounts.google.com", enabled: false, expected: false },
+  ]) {
+    await settingsDb.updateSettings({ oidcIssuer: issuer, oidcEnabled: enabled });
+    const response = await route.GET();
+    const body = (await response.json()) as BootstrapResponse;
+    assert.equal(body.oidcIsGoogle, expected, issuer);
+    assert.equal("oidcIssuer" in body, false);
+  }
 });
 
 test("public login bootstrap route POST rejects invalid JSON bodies", async () => {

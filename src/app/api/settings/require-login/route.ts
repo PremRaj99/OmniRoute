@@ -107,6 +107,11 @@ export async function GET(request?: Request) {
       authenticated && hasPassword ? await isPasswordStillDefault(settings) : false;
     const oidcEnabled = !!settings.oidcEnabled;
     const oidcDisablePasswordLogin = isOidcPasswordLoginDisabled(settings);
+    const oidcIssuer = typeof settings.oidcIssuer === "string" ? settings.oidcIssuer.trim() : "";
+    const oidcIsGoogle =
+      oidcEnabled &&
+      (oidcIssuer === "https://accounts.google.com" ||
+        oidcIssuer === "https://accounts.google.com/");
     // Booleans only. No passkey count and no credential id. A missing request
     // cannot be proved loopback, so passkey-only hides the password form.
     let passkeyAvailable = false;
@@ -130,6 +135,7 @@ export async function GET(request?: Request) {
       setupComplete,
       oidcEnabled,
       oidcDisablePasswordLogin,
+      oidcIsGoogle,
       passkeyAvailable,
       passwordLoginAllowed,
       ...nodeInfo,
@@ -147,6 +153,7 @@ export async function GET(request?: Request) {
         setupComplete: true,
         oidcEnabled: false,
         oidcDisablePasswordLogin: false,
+        oidcIsGoogle: false,
         passkeyAvailable: false,
         passwordLoginAllowed: true,
         ...nodeInfo,

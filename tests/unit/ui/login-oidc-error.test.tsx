@@ -76,6 +76,22 @@ describe.each([
     expect(container.textContent).toContain(messages.continueWithOidc);
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
+
+  it("uses the Google label and logo for a Google OIDC provider", async () => {
+    const container = await render("", {
+      oidcDisablePasswordLogin: oidcOnly,
+      oidcIsGoogle: true,
+    });
+    const googleButton = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === messages.signInWithGoogle
+    );
+    expect(googleButton).toBeDefined();
+    expect(
+      googleButton?.querySelector('img[src$="/providers/google.svg"]')?.getAttribute("alt")
+    ).toBe("");
+    expect(container.textContent).not.toContain(messages.continueWithOidc);
+    expect(container.querySelector('input[type="password"]') === null).toBe(oidcOnly);
+  });
 });
 
 it.each([true, false])(

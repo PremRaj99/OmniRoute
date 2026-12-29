@@ -4,6 +4,7 @@ import Icon from "@/shared/components/Icon";
 import { OmniRouteLockup } from "@/shared/components/OmniRouteLogo";
 
 import { useTranslations } from "next-intl";
+import Image from "next/image";
 
 import { useState, useEffect, useSyncExternalStore } from "react";
 // Direct module imports, not the "@/shared/components" barrel: the barrel
@@ -23,6 +24,41 @@ import { PasskeySignIn } from "./PasskeySignIn";
 // The OIDC callback opens this page with a full load, so its code never changes under it.
 const subscribeNever = () => () => {};
 
+function OidcSignInButton({
+  isGoogle,
+  variant,
+}: {
+  isGoogle: boolean;
+  variant: "primary" | "secondary";
+}) {
+  const t = useTranslations("auth");
+  return (
+    <Button
+      type="button"
+      variant={isGoogle ? "outline" : variant}
+      icon={isGoogle ? undefined : "login"}
+      className={
+        isGoogle
+          ? "w-full h-11 gap-2.5 text-sm font-medium border-[#747775] bg-white text-[#1f1f1f] hover:bg-[#f8f9fa] hover:text-[#1f1f1f]"
+          : "w-full h-11 text-sm"
+      }
+      onClick={() => (window.location.href = withBasePath("/api/auth/oidc/login"))}
+    >
+      {isGoogle && (
+        <Image
+          src={withBasePath("/providers/google.svg")}
+          alt=""
+          width={20}
+          height={20}
+          unoptimized
+          className="shrink-0"
+        />
+      )}
+      {t(isGoogle ? "signInWithGoogle" : "continueWithOidc")}
+    </Button>
+  );
+}
+
 export default function LoginPage() {
   const t = useTranslations("auth");
   const [password, setPassword] = useState("");
@@ -32,6 +68,7 @@ export default function LoginPage() {
   const [setupComplete, setSetupComplete] = useState<boolean | null>(null);
   const [oidcEnabled, setOidcEnabled] = useState<boolean | null>(null);
   const [oidcDisablePasswordLogin, setOidcDisablePasswordLogin] = useState<boolean | null>(null);
+  const [oidcIsGoogle, setOidcIsGoogle] = useState(false);
   // Missing flags keep today's password form. The passkey button waits for an explicit true.
   const [passwordLoginAllowed, setPasswordLoginAllowed] = useState(true);
   const [passkeyAvailable, setPasskeyAvailable] = useState(false);
@@ -72,6 +109,7 @@ export default function LoginPage() {
           setSetupComplete(!!data.setupComplete);
           setOidcEnabled(!!data.oidcEnabled);
           setOidcDisablePasswordLogin(!!data.oidcDisablePasswordLogin);
+          setOidcIsGoogle(data.oidcIsGoogle === true);
           setPasswordLoginAllowed(data.passwordLoginAllowed !== false);
           setPasskeyAvailable(data.passkeyAvailable === true);
         } else {
@@ -332,7 +370,7 @@ export default function LoginPage() {
                   {mfaStep
                     ? t("mfaPrompt")
                     : oidcEnabled && oidcDisablePasswordLogin
-                      ? t("continueWithOidc")
+                      ? t(oidcIsGoogle ? "googleSignInHint" : "continueWithOidc")
                       : t("enterPassword")}
                 </p>
               </div>
@@ -380,15 +418,7 @@ export default function LoginPage() {
                 </form>
               ) : oidcEnabled && oidcDisablePasswordLogin ? (
                 <div className="space-y-4">
-                  <Button
-                    type="button"
-                    variant="primary"
-                    icon="login"
-                    className="w-full h-11 text-sm"
-                    onClick={() => (window.location.href = withBasePath("/api/auth/oidc/login"))}
-                  >
-                    {t("continueWithOidc")}
-                  </Button>
+                  <OidcSignInButton isGoogle={oidcIsGoogle} variant="primary" />
                 </div>
               ) : (
                 <>
@@ -429,17 +459,7 @@ export default function LoginPage() {
 
                   {oidcEnabled && (
                     <div className="mt-4">
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        icon="login"
-                        className="w-full h-11 text-sm"
-                        onClick={() =>
-                          (window.location.href = withBasePath("/api/auth/oidc/login"))
-                        }
-                      >
-                        {t("continueWithOidc")}
-                      </Button>
+                      <OidcSignInButton isGoogle={oidcIsGoogle} variant="secondary" />
                     </div>
                   )}
                 </>

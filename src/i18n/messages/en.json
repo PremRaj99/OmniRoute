@@ -12346,6 +12346,8 @@
     "backToLogin": "Back to Login",
     "forgotPassword": "Forgot password?",
     "continueWithOidc": "Continue with OIDC",
+    "signInWithGoogle": "Sign in with Google",
+    "googleSignInHint": "Use your Google account to continue.",
     "oidcAccessDenied": "Your account does not have access to this dashboard. Contact your administrator.",
     "oidcSignInIncomplete": "Sign-in was not completed. Please try again.",
     "oidcSignInUnavailable": "OIDC sign-in is not available. Contact your administrator.",
