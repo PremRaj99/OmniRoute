@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for a published OmniRoute update every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+Unit=strat-gcp-update.service
+
+[Install]
+WantedBy=timers.target
