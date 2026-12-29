@@ -1,0 +1,147 @@
+name: Sync original OmniRoute
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strat-upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/cheaper-inference/OmniRoute.git
+  TARGET_BRANCH: release/v3.8.57
+
+jobs:
+  validate:
+    if: github.repository == 'PremRaj99/OmniRoute' && github.ref == 'refs/heads/release/v3.8.57'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      base: ${{ steps.merge.outputs.base }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
+    steps:
+      - name: Checkout the fork's deployment branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Prepare a three-way merge from the original default branch
+        id: merge
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD)
+          git remote add upstream "$UPSTREAM_URL"
+          git config remote.upstream.promisor true
+          git config remote.upstream.partialclonefilter blob:none
+          git fetch --no-tags --filter=blob:none upstream HEAD
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" "$base"; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            echo 'The fork already contains the latest upstream commit.'
+            exit 0
+          fi
+          tree=$(bash scripts/ops/strat-upstream-tree.sh "$base" "$upstream")
+
+          candidate=$(git -c user.name='StratAI Sync' -c user.email='stratai-sync@users.noreply.github.com' \
+            commit-tree "$tree" -p "$base" -p "$upstream" -m 'chore: sync original OmniRoute')
+          git checkout --detach "$candidate"
+          printf 'changed=true\nbase=%s\nupstream=%s\ntree=%s\n' "$base" "$upstream" "$tree" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - uses: ./.github/actions/npm-ci-retry
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          cache: "true"
+          install-scripts-profile: ci-bun-gates
+
+      - name: Verify Google sign-in and password rejection
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          DISABLE_SQLITE_AUTO_BACKUP: "true"
+          JWT_SECRET: ci-test-secret-with-sufficient-length-for-validation
+          API_KEY_SECRET: ci-test-api-key-secret-long
+        run: |
+          set -euo pipefail
+          node -e 'const assert = require("node:assert/strict"); const auth = require("./src/i18n/messages/en.json").auth; assert.equal(auth.signInWithGoogle, "Sign in with Google")'
+          node --import tsx/esm --import ./open-sse/utils/setupPolyfill.ts --import ./tests/_setup/isolateDataDir.ts \
+            --test --test-force-exit --test-concurrency=2 \
+            tests/unit/login-bootstrap-route.test.ts \
+            tests/unit/auth-login-route.test.ts \
+            tests/unit/oidc-callback.test.ts \
+            tests/unit/oidc-login-state.test.ts \
+            tests/unit/oidc-role-admission.test.ts \
+            tests/unit/oidc-settings-allowlist-guard.test.ts \
+            tests/unit/cli-connect-password-login-policy.test.ts
+          npm run test:vitest:ui -- tests/unit/ui/login-oidc-error.test.tsx tests/unit/ui/login-server-starting.test.tsx
+
+  publish:
+    needs: validate
+    if: needs.validate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout the validated fork base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.validate.outputs.base }}
+          persist-credentials: true
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Reproduce the validated merge and push without rewriting history
+        env:
+          BASE: ${{ needs.validate.outputs.base }}
+          UPSTREAM: ${{ needs.validate.outputs.upstream }}
+          EXPECTED_TREE: ${{ needs.validate.outputs.tree }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$UPSTREAM" =~ ^[0-9a-f]{40}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ $(git rev-parse HEAD) == "$BASE" ]]
+          git remote add upstream "$UPSTREAM_URL"
+          git config remote.upstream.promisor true
+          git config remote.upstream.partialclonefilter blob:none
+          git fetch --no-tags --filter=blob:none upstream "$UPSTREAM"
+          tree=$(bash scripts/ops/strat-upstream-tree.sh "$BASE" "$UPSTREAM")
+          [[ "$tree" == "$EXPECTED_TREE" ]]
+          timestamp=$(git show -s --format=%cI "$UPSTREAM")
+          commit=$(GIT_AUTHOR_DATE="$timestamp" GIT_COMMITTER_DATE="$timestamp" \
+            git -c user.name='StratAI Sync' -c user.email='stratai-sync@users.noreply.github.com' \
+            commit-tree "$tree" -p "$BASE" -p "$UPSTREAM" -m 'chore: sync original OmniRoute')
+          current=$(git ls-remote --exit-code origin "refs/heads/$TARGET_BRANCH" | cut -f1)
+          if [[ "$current" == "$BASE" ]]; then
+            git push origin "$commit:refs/heads/$TARGET_BRANCH"
+          elif [[ "$current" != "$commit" ]]; then
+            echo '::error::The deployment branch advanced during validation. The next sync will retry.'
+            exit 1
+          fi
+
+          # Pushes made with GITHUB_TOKEN do not trigger push workflows; the
+          # workflow_dispatch event is the documented exception.
+          for attempt in 1 2 3; do
+            if gh workflow run strat-gcp-deploy.yml --repo "$GITHUB_REPOSITORY" --ref "$TARGET_BRANCH"; then
+              printf 'Synced original commit `%s` as `%s` and dispatched the GCP deployment.\n' "$UPSTREAM" "$commit" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo '::error::The sync was pushed, but deployment dispatch failed. Retry this job.'
+          exit 1
