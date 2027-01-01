@@ -62,10 +62,7 @@ import {
   buildDefaultAllowClaudeMessage,
   applyClaudeClassifierReasoningDefault,
 } from "./chatCore/claudeClassifierCompat.ts";
-import {
-  enforceFinalOutputTokenBudget,
-  requiredOutputHeadroom,
-} from "./chatCore/finalOutputBudget.ts";
+import { gateFinalOutput, requiredOutputHeadroom } from "./chatCore/finalOutputBudget.ts";
 import { withResilienceActionsContext } from "./chatCore/resilienceAttemptContext.ts";
 import { notePreviousResponseResumed } from "./chatCore/resumedResilienceNotes.ts";
 import { runStreamingResponse } from "./chatCore/streamingResponse.ts";
@@ -165,11 +162,9 @@ import { resolveAgentGoalPolicy } from "../utils/agentGoalPolicy.ts";
 import { createChatStreamController } from "./chatCore/chatStreamController.ts";
 import * as streamFailure from "../utils/streamFailureFinalization.ts";
 import { normalizeUsage } from "../utils/usageTracking.ts";
-import { refreshWithRetry, runWithOnPersist, runWithCasGuard } from "../services/tokenRefresh.ts";
-import type { TokenRefreshBreakerOptions } from "../services/tokenRefresh/circuitBreaker.ts";
-import type { RefreshLogger } from "../services/tokenRefresh/shared.ts";
+import { runReactiveRefresh } from "./chatCore/reactiveRefresh.ts";
 import { createRevokedRefreshDeactivator } from "./chatCore/revokedRefresh.ts";
-import { raceClientAbort, throwIfClientAborted } from "../utils/clientAbort.ts";
+import { throwIfClientAborted } from "../utils/clientAbort.ts";
 import { createRequestLogger } from "../utils/requestLogger.ts";
 import { createPreparedRequestLogger } from "../utils/providerRequestLogging.ts";
 import { summarizeToolSources } from "../utils/toolSources.ts";
@@ -319,6 +314,7 @@ import { runPluginOnResponseHook } from "./chatCore/pluginOnResponse.ts";
 import { applyPostTranslationCompression } from "./chatCore/postTranslationCompression.ts";
 import { isJsonRecord } from "./chatCore/nonStreamingResponseParse.ts";
 import { recordNonStreamingUsageStats } from "./chatCore/nonStreamingUsageStats.ts";
+import { bindEndUserAttribution } from "../utils/endUserAttributionContext.ts";
 import {
   resolveCallLogSessionTag,
   resolveLaunchSessionTag,
@@ -379,6 +375,7 @@ import {
 } from "../services/rateLimitManager.ts";
 import { isKimiCapacityObservation, isKimiCoding } from "../services/kimiConcurrency.ts";
 import { markBlocked as markAccountSemaphoreBlocked } from "../services/accountSemaphore.ts";
+import { isChatGPTSubscriptionSharingQuota } from "../services/accountFallback/chatgptSubscriptionQuota.ts";
 import { isFreeQuotaExhausted403 } from "../services/accountFallback/creditExhaustionSignals.ts";
 import {
   isAnthropicCreditProvider,
@@ -438,7 +435,7 @@ import { applyStreamingPolicy } from "../utils/streamingPolicy.ts";
 import { generateRequestId } from "@/shared/utils/requestId";
 import { isLocalStreamLifecycleError } from "@/shared/utils/circuitBreaker";
 import { shouldIsolateProbeFailures } from "@/shared/utils/probeOrigin";
-import { writeTerminalStatus } from "@/shared/utils/terminalStatus";
+import { writeRefusedAccountStatus, writeTerminalStatus } from "@/shared/utils/terminalStatus";
 import {
   captureCodexConnectionFence,
   captureCodexConnectionOwnerFence,
@@ -545,55 +542,6 @@ function indexOfMessageWithNullContentPart(body: unknown): number {
 async function readLatestRefreshToken(connectionId: string): Promise<string | null> {
   const latest = await getProviderConnectionById(connectionId);
   return typeof latest?.refreshToken === "string" ? latest.refreshToken : null;
-}
-
-function runReactiveRefresh({
-  executor,
-  credentials,
-  persist,
-  connectionId,
-  attemptedRefreshToken,
-  log,
-  provider,
-  breaker,
-  signal,
-}: {
-  executor: { refreshCredentials: (credentials: unknown, log: unknown) => Promise<unknown> };
-  credentials: unknown;
-  persist: Parameters<typeof runWithOnPersist>[0];
-  connectionId: string;
-  attemptedRefreshToken: string | null;
-  log: RefreshLogger | undefined;
-  provider: string;
-  breaker: TokenRefreshBreakerOptions;
-  signal: AbortSignal;
-}): Promise<Record<string, unknown> | null> {
-  throwIfClientAborted(signal);
-  const casGuard = connectionId
-    ? {
-        expectedRefreshToken: attemptedRefreshToken,
-        reread: () => readLatestRefreshToken(connectionId),
-      }
-    : null;
-  return raceClientAbort(
-    refreshWithRetry(
-      () =>
-        runWithCasGuard(casGuard, () =>
-          runWithOnPersist(persist, () => executor.refreshCredentials(credentials, log))
-        ),
-      3,
-      log,
-      provider,
-      {
-        ...(connectionId ? { connectionId } : {}),
-        scope: breaker.scope,
-        failureThreshold: breaker.failureThreshold,
-        cooldownMs: breaker.cooldownMs,
-        signal,
-      }
-    ),
-    signal
-  ) as Promise<Record<string, unknown> | null>;
 }
 
 // Path of the first assistant tool_call whose function.name is present but not a string, or null.
@@ -887,7 +835,7 @@ async function handleChatCoreInner({
   // header is present; null for every other request, so their session_tag is unchanged.
   const launchSessionTag = resolveLaunchSessionTag(clientRawRequest?.headers, apiKeyInfo);
   // The usage builder is pure. This closure reads the active connection and writes the row.
-  const persistFailureUsage = (
+  const saveFailureUsage = (
     statusCode: number,
     errorCode?: string | null,
     aggregate?: FailureUsageAggregate | null,
@@ -913,6 +861,7 @@ async function handleChatCoreInner({
       { deduplicate: false }
     ).catch(() => {});
   };
+  const persistFailureUsage = bindEndUserAttribution(saveFailureUsage, () => contentNoLog);
   // Key-health updater extracted to chatCore/keyHealth.ts (#3501); bind the per-request log once
   // and delegate so the existing call sites stay byte-identical.
   const recordKeyHealthStatus = (
@@ -2195,7 +2144,7 @@ async function handleChatCoreInner({
           stackedPipeline: useResolved
             ? (compressionPlan.stackedPipeline as CompressionConfig["stackedPipeline"])
             : (requestPipeline ??
-              applyStackedLossyRequestPolicy(config.stackedPipeline ?? [], compressionHeader)),
+              applyStackedLossyRequestPolicy(config, compressionHeader)),
         };
       }
       let compressionAnalyticsRecorded = false;
@@ -2779,9 +2728,10 @@ async function handleChatCoreInner({
   const modelOutputCap = toPositiveInteger(
     dotHooshModel?.outputTokenLimit ?? getExplicitModelOutputCap({ provider, model: effectiveModel })
   );
+  const isClaudeCodeCompatible = usesClaudeBridge(provider, targetFormat, credentials);
   // enforceOutputTokenBudget against the concrete target + the reject / adjusted-fields logs:
   // extracted to chatCore/finalOutputBudget.ts (chatCore slice 2).
-  const outputBudget = enforceFinalOutputTokenBudget({
+  const outputBudget = gateFinalOutput({
     body: body as Record<string, unknown>,
     finalEstimatedInputTokens,
     finalContextLimit: contextLimitEnforced ? finalContextLimit : null,
@@ -2792,6 +2742,7 @@ async function handleChatCoreInner({
     effectiveModel,
     sourceFormat,
     targetFormat,
+    stream: stream || isClaudeCodeCompatible || providerRequiresStreaming,
     log,
   });
   if (outputBudget.ok === false) {
@@ -2800,8 +2751,8 @@ async function handleChatCoreInner({
       HTTP_STATUS.BAD_REQUEST,
       outputBudget.message,
       null,
-      "context_length_exceeded",
-      "invalid_request_error"
+      outputBudget.code,
+      outputBudget.type
     );
   }
   body = outputBudget.body;
@@ -2830,7 +2781,6 @@ async function handleChatCoreInner({
   }
 
   const isClaudePassthrough = sourceFormat === FORMATS.CLAUDE && targetFormat === FORMATS.CLAUDE;
-  const isClaudeCodeCompatible = usesClaudeBridge(provider, targetFormat, credentials);
   // The client chose reasoning_effort, the Claude translator may lower it: say so in a response header.
   // kimi-coding sends the effort as asked (applyKimiCodingThinking) and the Claude Code bridge maps
   // it on its own (claudeCodeCompatible.ts), so on those paths the header would report a wrong value.
@@ -2863,6 +2813,7 @@ async function handleChatCoreInner({
   // account already produced output is held to the target budget again.
   comboFirstOutput?.onAttemptStart?.();
   const streamForFirstOutput = shouldStreamUpstreamForFirstOutput({
+    maxTokens: body.max_tokens,
     stream,
     upstreamStream: stream || isClaudeCodeCompatible || providerRequiresStreaming,
     targetFormat,
@@ -3627,6 +3578,7 @@ async function handleChatCoreInner({
       persist: persistFn,
       connectionId: casConnectionId,
       attemptedRefreshToken,
+      readLatestRefreshToken,
       log,
       provider,
       breaker: resilienceSettings.tokenRefreshBreaker,
@@ -3763,11 +3715,10 @@ async function handleChatCoreInner({
           return;
         if (errorType === PROVIDER_ERROR_TYPES.FORBIDDEN) {
           const probeIsolated = await shouldIsolateProbeFailures();
-          await writeTerminalStatus(
+          const switchedOff = await writeRefusedAccountStatus(
             errorConnectionId,
             {
               testStatus: "banned",
-              isActive: false,
               lastError: persistentMessage,
               lastErrorType: errorType,
               errorCode: String(statusCode),
@@ -3780,7 +3731,7 @@ async function handleChatCoreInner({
             );
           } else {
             console.warn(
-              `[provider] Node ${errorConnectionId} banned (${statusCode}) -- disabling permanently`
+              `[provider] Node ${errorConnectionId} banned (${statusCode}) -- ${switchedOff ? "disabling permanently" : "out of routing, left switched on"}`
             );
           }
         } else if (errorType === PROVIDER_ERROR_TYPES.ACCOUNT_DEACTIVATED) {
@@ -3801,11 +3752,10 @@ async function handleChatCoreInner({
             );
           } else {
             const probeIsolated2 = await shouldIsolateProbeFailures();
-            await writeTerminalStatus(
+            const switchedOff = await writeRefusedAccountStatus(
               errorConnectionId,
               {
                 testStatus: "deactivated",
-                isActive: false,
                 lastError: persistentMessage,
                 lastErrorType: errorType,
                 errorCode: String(statusCode),
@@ -3818,7 +3768,7 @@ async function handleChatCoreInner({
               );
             } else {
               console.warn(
-                `[provider] Node ${errorConnectionId} account deactivated (${statusCode}) -- disabling permanently`
+                `[provider] Node ${errorConnectionId} account deactivated (${statusCode}) -- ${switchedOff ? "disabling permanently" : "out of routing, left switched on"}`
               );
             }
           }
@@ -3852,14 +3802,15 @@ async function handleChatCoreInner({
             let quotaCooldownMs = kimiRateLimitResetAt
               ? Math.max(new Date(kimiRateLimitResetAt).getTime() - Date.now(), 0)
               : retryAfterMs || COOLDOWN_MS.rateLimit;
-            const deferAntigravityQuotaStateToCaller = shouldDeferAntigravityQuotaStateToCaller(
-              provider,
-              typeof onStreamFailure === "function"
-            );
             const isAntigravityQuotaFamily = shouldDeferAntigravityQuotaStateToCaller(
               provider,
               true
             );
+            // #23854: the caller pauses a spent ChatGPT account; a lock here would outlive that.
+            const deferAntigravityQuotaStateToCaller =
+              typeof onStreamFailure === "function" &&
+              (isAntigravityQuotaFamily ||
+                isChatGPTSubscriptionSharingQuota(provider, statusCode, message, upstreamErrorBody));
             let coreOwnedAntigravityLockout: {
               cooldownMs: number;
               failureCount: number;
